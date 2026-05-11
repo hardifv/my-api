@@ -1,0 +1,147 @@
+name: CD — Build, Push & Deploy
+
+# Se ejecuta solo cuando hay push a main (merge de PR)
+on:
+  push:
+    branches:
+      - main
+
+env:
+  AWS_REGION: us-east-1
+  ECR_REPOSITORY: my-api
+  EKS_CLUSTER_NAME: my-cluster
+  HELM_RELEASE_NAME: my-api
+  HELM_CHART_PATH: ./helm/my-api
+  NAMESPACE: production
+
+jobs:
+  # ─── Job 1: Build y Push a ECR ──────────────────────────────────────────────
+  build-and-push:
+    name: Build & Push to ECR
+    runs-on: ubuntu-latest
+    outputs:
+      # Pasar el tag de imagen al job de deploy
+      image-tag: ${{ steps.meta.outputs.image-tag }}
+      ecr-registry: ${{ steps.login-ecr.outputs.registry }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      # OIDC: autentica GitHub Actions con AWS sin usar access keys estáticas
+      # Requiere configurar un IAM Identity Provider en AWS para GitHub
+      - name: Configure AWS credentials via OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          # Sin access keys — GitHub Actions asume el rol via OIDC token
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      # Genera el tag usando el SHA corto del commit (trazabilidad total)
+      - name: Generate image metadata
+        id: meta
+        run: |
+          SHORT_SHA=$(echo "${{ github.sha }}" | cut -c1-7)
+          echo "image-tag=${SHORT_SHA}" >> $GITHUB_OUTPUT
+          echo "Image tag: ${SHORT_SHA}"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build and push to ECR
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          push: true
+          tags: |
+            ${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${{ steps.meta.outputs.image-tag }}
+            ${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:latest
+          build-args: |
+            APP_VERSION=${{ steps.meta.outputs.image-tag }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  # ─── Job 2: Deploy a EKS con Helm ───────────────────────────────────────────
+  deploy:
+    name: Deploy to EKS
+    runs-on: ubuntu-latest
+    needs: build-and-push
+    environment: production  # requiere aprobación manual si está configurado en GitHub
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials via OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      # Actualiza el kubeconfig local para apuntar al cluster EKS
+      - name: Update kubeconfig for EKS
+        run: |
+          aws eks update-kubeconfig \
+            --region ${{ env.AWS_REGION }} \
+            --name ${{ env.EKS_CLUSTER_NAME }}
+
+      - name: Setup Helm
+        uses: azure/setup-helm@v4
+        with:
+          version: "v3.14.0"
+
+      # helm upgrade --install: crea el release si no existe, actualiza si existe
+      - name: Deploy with Helm
+        run: |
+          helm upgrade --install ${{ env.HELM_RELEASE_NAME }} ${{ env.HELM_CHART_PATH }} \
+            --namespace ${{ env.NAMESPACE }} \
+            --create-namespace \
+            --set image.repository=${{ needs.build-and-push.outputs.ecr-registry }}/${{ env.ECR_REPOSITORY }} \
+            --set image.tag=${{ needs.build-and-push.outputs.image-tag }} \
+            --set env.APP_VERSION=${{ needs.build-and-push.outputs.image-tag }} \
+            --atomic \
+            --timeout 5m \
+            --wait
+          # --atomic: hace rollback automático si el deploy falla
+          # --wait: espera que todos los pods estén Ready antes de continuar
+
+      # Smoke test: valida que el endpoint /health responde correctamente
+      - name: Smoke test — health check
+        run: |
+          # Obtener la URL del LoadBalancer
+          LB_URL=$(kubectl get svc ${{ env.HELM_RELEASE_NAME }} \
+            -n ${{ env.NAMESPACE }} \
+            -o jsonpath='{.status.loadBalancer.ingress[0].hostname}')
+
+          echo "Testing endpoint: http://${LB_URL}/health"
+
+          # Retry hasta 10 veces esperando que el LB esté listo
+          for i in $(seq 1 10); do
+            STATUS=$(curl -s -o /dev/null -w "%{http_code}" http://${LB_URL}/health)
+            if [ "$STATUS" = "200" ]; then
+              echo "✅ Health check passed (HTTP $STATUS)"
+              exit 0
+            fi
+            echo "Attempt $i: HTTP $STATUS — retrying in 15s..."
+            sleep 15
+          done
+
+          echo "❌ Health check failed after 10 attempts"
+          exit 1
+
+      # Notificación de deploy exitoso (opcional pero profesional)
+      - name: Notify deploy success
+        if: success()
+        run: |
+          echo "✅ Deploy ${{ needs.build-and-push.outputs.image-tag }} to ${{ env.NAMESPACE }} successful"
+          # Aquí podrías agregar: curl a Slack webhook, crear GitHub release, etc.
+
+      - name: Rollback on failure
+        if: failure()
+        run: |
+          echo "❌ Deploy failed — rolling back..."
+          helm rollback ${{ env.HELM_RELEASE_NAME }} --namespace ${{ env.NAMESPACE }}
