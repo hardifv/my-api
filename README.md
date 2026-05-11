@@ -103,3 +103,4 @@ docker run -p 3000:3000 my-api
 - **`--atomic` en Helm**: rollback automático si el deploy falla
 - **Trivy en CI**: bloquea PRs con vulnerabilidades CRITICAL/HIGH antes del merge
 - **Commit SHA como image tag**: trazabilidad total entre deploy y código
+# test
